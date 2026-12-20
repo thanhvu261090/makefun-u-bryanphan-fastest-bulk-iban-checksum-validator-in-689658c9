@@ -6,67 +6,104 @@ import fs from 'node:fs';
 // Fallback: if /input has no *.in files, read stdin and write stdout.
 // One candidate per line; output "<CC> VALID" / "<CC> INVALID"
 // ("XX INVALID" when fewer than 2 leading ASCII letters).
-// Whole-file read + array join keeps per-line overhead minimal for bulk runs.
+//
+// Single pass over the raw bytes: spaces skipped, a-z upper-cased as they
+// come. A valid IBAN is pure ASCII, so byte-wise checks give the same
+// answers as character-wise ones; any non-ASCII byte simply fails the
+// pattern (and can never be one of the two leading ASCII letters).
+// The mod-97 runs over the rearranged string by folding characters from
+// position 4 onward as they arrive and the first 4 at end of line,
+// reducing only when the accumulator grows large — no BigInt, no regex,
+// and no per-line string building beyond the answer itself.
 
-function processText(text) {
-  if (text.length === 0) return '';
-  const lines = text.split('\n');
-  // A trailing newline terminates the last line; it is not an extra line.
-  if (lines[lines.length - 1] === '') lines.pop();
+function processBuffer(buf) {
+  const out = [];
+  const n = buf.length;
 
-  const out = new Array(lines.length);
-  for (let n = 0; n < lines.length; n++) {
-    let line = lines[n];
-    if (line.charCodeAt(line.length - 1) === 13) line = line.slice(0, -1); // CRLF
+  // Per-line state, reset at each LF.
+  let len = 0; // cleaned length (spaces removed)
+  let cc0 = 0; // first cleaned byte, upper-cased
+  let cc1 = 0; // second cleaned byte, upper-cased
+  let head = 0; // first 4 cleaned bytes packed for the rearranged fold
+  let ok = true; // pattern /^[A-Z]{2}\d{2}[A-Z0-9]*$/ so far
+  let acc = 0; // running mod-97 accumulator (reduced lazily)
+  let dirty = false; // current line has any byte at all (incl. spaces)
 
-    // Strip spaces and uppercase (ASCII only) in one pass.
-    // Non-ASCII characters are kept as-is so they fail validation below
-    // and never count toward the country code.
-    let s = '';
-    for (let i = 0; i < line.length; i++) {
-      const c = line.charCodeAt(i);
-      if (c === 32) continue; // space
-      s += c >= 97 && c <= 122 ? String.fromCharCode(c - 32) : line[i];
-    }
-
-    const c0 = s.charCodeAt(0);
-    const c1 = s.charCodeAt(1);
-    // Note: a literal "XX" country code is a real CC and can be VALID;
-    // track "has two leading letters" separately from the printed CC.
-    const hasCc = c0 >= 65 && c0 <= 90 && c1 >= 65 && c1 <= 90;
-    const cc = hasCc ? s.slice(0, 2) : 'XX';
-
-    let valid = false;
-    const len = s.length;
-    if (
-      len >= 15 &&
-      len <= 34 &&
-      hasCc &&
-      s.charCodeAt(2) >= 48 && s.charCodeAt(2) <= 57 &&
-      s.charCodeAt(3) >= 48 && s.charCodeAt(3) <= 57
-    ) {
-      // Rearranged mod-97: chars [4..] then [0..3], letters A-Z -> 10-35.
-      // Incremental remainder, no BigInt. Check digits are unrestricted
-      // (00/01/99 allowed); validity is purely length + charset + mod 97.
-      let mod = 0;
-      let ok = true;
-      for (let k = 0; k < len; k++) {
-        const c = s.charCodeAt(k < len - 4 ? k + 4 : k - (len - 4));
-        if (c >= 48 && c <= 57) {
-          mod = (mod * 10 + (c - 48)) % 97;
-        } else if (c >= 65 && c <= 90) {
-          mod = (mod * 100 + (c - 55)) % 97; // A=10 .. Z=35
-        } else {
-          ok = false;
-          break;
+  for (let i = 0; i < n; i++) {
+    const b = buf[i];
+    if (b === 10) {
+      // End of line: fold the first 4 characters (moved to the end).
+      if (ok && len >= 15 && len <= 34) {
+        let h = head;
+        for (let k = 0; k < 4; k++) {
+          const c = (h >> (24 - 8 * k)) & 255;
+          if (acc > 1000000000) acc %= 97;
+          acc = c >= 48 && c <= 57 ? acc * 10 + (c - 48) : acc * 100 + (c - 55);
         }
+        ok = acc % 97 === 1;
+      } else {
+        ok = false;
       }
-      valid = ok && mod === 1;
+      const cc =
+        cc0 >= 65 && cc0 <= 90 && cc1 >= 65 && cc1 <= 90
+          ? String.fromCharCode(cc0, cc1)
+          : 'XX';
+      out.push(cc + (ok ? ' VALID\n' : ' INVALID\n'));
+      len = 0;
+      cc0 = 0;
+      cc1 = 0;
+      head = 0;
+      ok = true;
+      acc = 0;
+      dirty = false;
+      continue;
     }
-
-    out[n] = cc + (valid ? ' VALID' : ' INVALID');
+    dirty = true;
+    if (b === 32) continue; // strip spaces
+    const c = b >= 97 && b <= 122 ? b - 32 : b; // ASCII uppercase
+    if (len === 0) cc0 = c;
+    else if (len === 1) cc1 = c;
+    if (len < 4) head = (head << 8) | c;
+    if (ok) {
+      if (len < 2) {
+        if (c < 65 || c > 90) ok = false;
+      } else if (len < 4) {
+        if (c < 48 || c > 57) ok = false; // check digits, unrestricted
+      } else if (c >= 48 && c <= 57) {
+        if (acc > 1000000000) acc %= 97;
+        acc = acc * 10 + (c - 48);
+      } else if (c >= 65 && c <= 90) {
+        if (acc > 1000000000) acc %= 97;
+        acc = acc * 100 + (c - 55); // A=10 .. Z=35
+      } else {
+        ok = false;
+      }
+    }
+    len++;
   }
-  return out.length ? out.join('\n') + '\n' : '';
+
+  // A final line without a trailing LF still gets its answer;
+  // a trailing LF starts no further line.
+  if (dirty) {
+    if (ok && len >= 15 && len <= 34) {
+      let h = head;
+      for (let k = 0; k < 4; k++) {
+        const c = (h >> (24 - 8 * k)) & 255;
+        if (acc > 1000000000) acc %= 97;
+        acc = c >= 48 && c <= 57 ? acc * 10 + (c - 48) : acc * 100 + (c - 55);
+      }
+      ok = acc % 97 === 1;
+    } else {
+      ok = false;
+    }
+    const cc =
+      cc0 >= 65 && cc0 <= 90 && cc1 >= 65 && cc1 <= 90
+        ? String.fromCharCode(cc0, cc1)
+        : 'XX';
+    out.push(cc + (ok ? ' VALID\n' : ' INVALID\n'));
+  }
+
+  return out.join('');
 }
 
 let inputFiles = [];
@@ -80,10 +117,8 @@ if (inputFiles.length > 0) {
   fs.mkdirSync('/output', { recursive: true });
   for (const file of inputFiles) {
     const id = file.slice(0, -3);
-    const text = fs.readFileSync('/input/' + file, 'utf8');
-    fs.writeFileSync('/output/' + id + '.out', processText(text));
+    fs.writeFileSync('/output/' + id + '.out', processBuffer(fs.readFileSync('/input/' + file)));
   }
 } else {
-  const text = fs.readFileSync(0, 'utf8');
-  process.stdout.write(processText(text));
+  process.stdout.write(processBuffer(fs.readFileSync(0)));
 }

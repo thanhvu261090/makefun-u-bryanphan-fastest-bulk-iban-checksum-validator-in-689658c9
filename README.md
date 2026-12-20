@@ -6,8 +6,9 @@
 
 A single-file, stdlib-only Node program (`main.ts`, plain JS, only `node:fs`) that
 validates bulk IBAN candidates with the ISO 13616 mod-97 checksum, built for
-speed: one pass to strip spaces and uppercase, then an incremental mod-97
-remainder over the rearranged string — no BigInt, no regex on the hot path.
+speed: a single pass over the raw bytes that strips spaces, upper-cases
+a-z, checks the pattern and folds the rearranged mod-97 as it goes —
+no BigInt, no regex, no per-line string building.
 
 ## How it works
 
