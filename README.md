@@ -4,7 +4,7 @@
 
 # Fastest Bulk IBAN Checksum Validator in Node
 
-A single-file, stdlib-only Node program (`main.mjs`, only `node:fs`) that
+A single-file, stdlib-only Node program (`main.ts`, plain JS, only `node:fs`) that
 validates bulk IBAN candidates with the ISO 13616 mod-97 checksum, built for
 speed: one pass to strip spaces and uppercase, then an incremental mod-97
 remainder over the rearranged string — no BigInt, no regex on the hot path.
@@ -32,13 +32,13 @@ File mode (judge): if `/input` contains `*.in` files, each
 `/input/<id>.in` is processed to `/output/<id>.out`.
 
 ```sh
-node main.mjs
+node main.ts
 ```
 
 Stdin mode (otherwise): one candidate per line on stdin, results on stdout.
 
 ```sh
-printf 'GB82 WEST 1234 5698 7654 32\nDE89 3704 0044 0532 0130 01\n12345\n' | node main.mjs
+printf 'GB82 WEST 1234 5698 7654 32\nDE89 3704 0044 0532 0130 01\n12345\n' | node main.ts
 # GB VALID
 # DE INVALID
 # XX INVALID

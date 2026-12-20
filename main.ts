@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 
 // Fast bulk IBAN checksum validator (ISO 13616 mod-97).
-// - If /input contains *.in files: process each to /output/<id>.out
-// - Otherwise: read stdin, write stdout.
+// Graded entry point: `node main.ts` with stdin closed — reads the *.in
+// file(s) in /input and writes /output/<id>.out for each.
+// Fallback: if /input has no *.in files, read stdin and write stdout.
 // One candidate per line; output "<CC> VALID" / "<CC> INVALID"
 // ("XX INVALID" when fewer than 2 leading ASCII letters).
 // Whole-file read + array join keeps per-line overhead minimal for bulk runs.
@@ -18,7 +19,9 @@ function processText(text) {
     let line = lines[n];
     if (line.charCodeAt(line.length - 1) === 13) line = line.slice(0, -1); // CRLF
 
-    // Strip spaces and uppercase (ASCII) in one pass.
+    // Strip spaces and uppercase (ASCII only) in one pass.
+    // Non-ASCII characters are kept as-is so they fail validation below
+    // and never count toward the country code.
     let s = '';
     for (let i = 0; i < line.length; i++) {
       const c = line.charCodeAt(i);
@@ -28,20 +31,23 @@ function processText(text) {
 
     const c0 = s.charCodeAt(0);
     const c1 = s.charCodeAt(1);
-    const cc =
-      c0 >= 65 && c0 <= 90 && c1 >= 65 && c1 <= 90 ? s.slice(0, 2) : 'XX';
+    // Note: a literal "XX" country code is a real CC and can be VALID;
+    // track "has two leading letters" separately from the printed CC.
+    const hasCc = c0 >= 65 && c0 <= 90 && c1 >= 65 && c1 <= 90;
+    const cc = hasCc ? s.slice(0, 2) : 'XX';
 
     let valid = false;
     const len = s.length;
     if (
       len >= 15 &&
       len <= 34 &&
-      cc !== 'XX' &&
+      hasCc &&
       s.charCodeAt(2) >= 48 && s.charCodeAt(2) <= 57 &&
       s.charCodeAt(3) >= 48 && s.charCodeAt(3) <= 57
     ) {
       // Rearranged mod-97: chars [4..] then [0..3], letters A-Z -> 10-35.
-      // Incremental remainder, no BigInt.
+      // Incremental remainder, no BigInt. Check digits are unrestricted
+      // (00/01/99 allowed); validity is purely length + charset + mod 97.
       let mod = 0;
       let ok = true;
       for (let k = 0; k < len; k++) {
